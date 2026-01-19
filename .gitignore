@@ -1,0 +1,36 @@
+# Texture/Image extensions
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.bmp
+*.tiff
+
+# Latex Intermediate Files
+*.aux
+*.bbl
+*.blg
+*.dvi
+*.fdb_latexmk
+*.fls
+*.log
+*.lof
+*.lot
+*.out
+*.toc
+*.synctex.gz
+*.synctex
+*.maf
+*.mtc*
+*.ist
+*.glo
+*.gls
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+*.swp
+*~

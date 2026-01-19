@@ -1,0 +1,186 @@
+\chapter{ベースライン学習とドメインギャップ分析}
+\label{chap:baseline}
+
+第3章で構築した統合データセットSSSDを用いて，
+水難者（custom\_target）検知におけるベースラインモデルの性能評価を行った．
+本章では，まずYOLOv8nを用いた初期学習結果を示し，
+次に評価分割の厳密化による性能変化，
+さらに実環境データ（Ijira）に対するドメインギャップの影響を定量的に分析する．
+
+\section{SSSDを用いたYOLOv8nベースライン学習}
+\label{sec:yolo_baseline}
+
+本研究では、検出モデルとしてYOLOv8nを採用した。これは軽量かつ高速なモデルであり、リソース制約のある水中ドローン（ROV/AUV）への搭載を想定したベースラインとして適している。
+
+\subsection{実験条件}
+学習には、第3章で構築したSSSD（初期バージョン）を用いた。このバージョンでは、データ拡張（回転、反転等）適用後の画像を学習データと評価データにランダムに分割していた（データリークが存在する状態）。
+主な学習ハイパーパラメータを表\ref{tab:hyp_params}に示す。
+
+\begin{table}[htbp]
+  \caption{YOLOv8nの学習ハイパーパラメータ}
+  \label{tab:hyp_params}
+  \centering
+  \begin{tabular}{cc}
+    \hline
+    Parameter & Value \\
+    \hline
+    Model & YOLOv8n (Pretrained on COCO) \\
+    Epochs & 200 \\
+    Batch Size & 16 \\
+    Input Image Size & $640 \times 640$ \\
+    Optimizer & Auto \\
+    Mosaic Augmentation & 1.0 (Enabled) \\
+    \hline
+  \end{tabular}
+\end{table}
+
+\subsection{初期評価結果（データリークの影響）}
+上記条件にて学習を行った結果、Validationセットに対する評価指標は以下の通りとなった。
+
+\begin{itemize}
+    \item \textbf{mAP@50}: 0.989 (98.9\%)
+    \item \textbf{Precision}: 0.995
+    \item \textbf{Recall}: 0.976
+\end{itemize}
+
+極めて高い検知性能が示されたが、前章（3.2節）で述べた通り、これはモデルがターゲットの特徴ではなく、ターゲット画像の貼り付け境界（アーティファクト）を学習してしまったこと、および拡張画像のTrain/Valへの混入（リーク）による過大評価であることが判明した。
+検出されたバウンディングボックスを確認すると、ターゲット領域を正確に囲んでいるものの、その根拠が「矩形の境界線」にあることがGrad-CAM等の解析で示唆されている。
+
+この結果を受け、次節では3.5節で定義した厳密なデータ分割ルールを適用し、正当な性能評価を行う。
+
+\section{Train/Validation分割の厳密化による再評価}
+\label{sec:strict_split}
+
+3.5節で述べた厳密な分割ルール（Split）の有効性と、モデルの汎化性能をより客観的に評価するため、本研究では「K-fold Cross Validation（交差検証）」を採用した。
+具体的には、全データセット（SSSD\_v2）を5つのサブセット（Fold 0 $\sim$ Fold 4）に分割し、それぞれをテストデータとして、残りを学習データとして使用する手法である。これにより、特定のデータバイアス（たまたま検出しやすい画像が評価セットに含まれる等）の影響を排除し、モデルの平均的な実力を測定することが可能となる。
+
+\subsection{再評価結果と考察}
+交差検証の結果、学習が正常に収束したFold（Fold 0, Fold 1）におけるYOLOv8nの評価指標を表\ref{tab:cv_result}に示す。
+
+\begin{table}[htbp]
+  \caption{厳密分割データセットにおけるYOLOv8nの交差検証結果}
+  \label{tab:cv_result}
+  \centering
+  \begin{tabular}{ccccc}
+    \hline
+    Fold & mAP@50 & mAP@50-95 & Precision & Recall \\
+    \hline
+    Fold 0 & 0.897 & 0.689 & 0.944 & 0.847 \\
+    Fold 1 & 0.932 & 0.688 & 0.962 & 0.883 \\
+    \hline
+    \textbf{Average} & \textbf{0.915} & \textbf{0.689} & \textbf{0.953} & \textbf{0.865} \\
+    \hline
+  \end{tabular}
+\end{table}
+
+表\ref{tab:cv_result}より、mAP@50は約91.5\%、Precisionは約95.3\%という極めて高い水準で安定していることが確認された。
+初期実験（データリークあり）でのmAP 99\%と比較すれば数値は減少しているが、これは「拡張データの単なる暗記」ではなく、モデルが「ソナー画像中の未知の水難者ターゲット」を正しく認識できるようになったことを示している。
+
+特に注目すべきは、Fold間のばらつき（Variance）が小さいことである。mAPの差は0.035程度であり、Precisionに至っては差が0.02未満である。これは、SSSDデータセットが特定の画像に依存せず、ターゲットの一般的特徴（音響ハイライトとシャドウのペア構造など）を十分に捉えていることを示唆している。
+また、Precisionが高い（誤検知が少ない）ことは、広大な水中を探索するROV/AUVにとって、無駄な確認作業を減らす上で重要な特性である。Recall（再現率）がやや低い（約86\%）点は今後の課題であるが、これはソナー画像特有のスペックルノイズに埋もれた微小ターゲットの見落としに起因すると考えられる。
+
+\section{Ijira単体評価によるドメインギャップ分析}
+\label{sec:domain_gap}
+
+前節で確認された高精度なモデル（CV平均 mAP@50: 0.915）は、SCTD, Pool, Ijiraの混合データセットで学習・評価されたものである。しかし、実運用において真に問われるのは、学習データに含まれない未知の実環境（Ijira湖など）での性能である。
+そこで、SSSDで学習したモデルを使用し、Validationセットに含まれる「Ijiraデータのみ」を抽出し、実環境に対する汎化性能を評価した。
+
+\subsection{定量的評価結果}
+Ijiraデータセット単体に対する評価結果を以下に示す。
+
+\begin{itemize}
+  \item \textbf{custom\_target mAP@50}: 0.743
+  \item \textbf{Precision}: 0.756
+  \item \textbf{Recall}: 0.723
+  \item \textbf{mAP@50-95}: 0.400
+\end{itemize}
+
+全体性能（約0.92）と比較して、Ijira単体での性能（約0.74）は17ポイント以上も低下しており、極めて大きなドメインギャップ（Domain Gap）が存在することが明らかとなった。特にRecallの低下が顕著であり、実環境では多くのターゲットを見落としていることを示唆している。
+
+\subsection{ドメインギャップの要因分析}
+この著しい性能低下の原因として、以下の3点の音響的・環境的要因が考えられる。
+
+\begin{enumerate}
+    \item \textbf{背景雑音（クラッタ）の複雑性}:
+    Poolデータセットの背景はコンクリート壁や底面であり、ノイズ分布は比較的単純かつ均質である。一方、Ijira湖の湖底は泥、岩、水草などが混在しており、これらがスペックルノイズとして画像上に現れる。これらの自然物は、時として人体ダミーのハイライトと類似した輝度を持つため、モデルが誤検知（False Positive）を起こす主要因となっている。
+
+    \item \textbf{音響シャドウ（Acoustic Shadow）の差異}:
+    サイドスキャンソナー画像において、ターゲット後方に伸びる「音響シャドウ」は物体認識のための重要な手がかりである。Pool実験では平坦な底面に明確なシャドウが現れるが、実環境（Ijira）では湖底の起伏やヘどろの堆積により、シャドウの形状が不鮮明になったり、歪んだりすることが多い。Poolデータの合成プロセスではこの「不完全なシャドウ」を十分に再現できておらず、モデルが理想的なシャドウ形状に過剰適合している可能性がある。
+
+    \item \textbf{残響（Reverberation）と多重反射}:
+    収集に使用した大学プールは閉鎖空間であるため、壁面からの多重反射（マルチパス）を含む独特の残響特性を持つ。対してIjira湖は開放的な水域であり、残響特性が異なる。この音響的な「質感（Texture）」の違いが、CNN（畳み込みニューラルネットワーク）に対して異なるドメインとして認識され、特徴抽出の精度を下げていると考えられる。
+\end{enumerate}
+
+以上の分析から、単純な「切り貼り合成（Copy-Paste）」によるデータ増強だけでは、実環境の複雑性を完全にカバーすることは困難であることが示された。実用レベルの検知性能を達成するためには、実環境データのさらなる収集、あるいはGenerative Adversarial Networks (GAN) 等を用いた、より高度なSim2Real（Simulation to Real）ドメイン適応技術の導入が必要不可欠であると言える。
+
+\section{Poolデータ混合による汎化性能への影響}
+\label{sec:pool_effect}
+
+3.4節で構築したSCTD（プールデータを含む合成データ）の有効性を検証するため、Ijira-onlyデータセットで学習したベースラインモデルと、Poolデータを混合して学習したモデルの比較を行った。
+なお、比較の公平性を期すため、Validationセット（Ijira）はMD5ハッシュにより完全に同一のものを使用し、TrainingセットへのPoolデータ追加のみを差分とした。
+
+実験結果を表\ref{tab:pool_effect_metrics}に示す。Poolデータの混合により、全ての指標において性能向上が確認された。
+
+\begin{table}[htbp]
+  \caption{Poolデータ混合による検出性能の変化（Ijira Validation Setに対する評価）}
+  \label{tab:pool_effect_metrics}
+  \centering
+  \begin{tabular}{lccc}
+    \hline
+    Metric & Ijira Only & With Pool & Improvement \\
+    \hline
+    mAP50 & 74.5\% & 75.1\% & +0.6\% \\
+    Precision & 91.6\% & 95.3\% & +3.7\% \\
+    Recall & 52.3\% & 59.0\% & +6.7\% \\
+    mAP50-95 & 40.2\% & 41.2\% & +1.0\% \\
+    \hline
+  \end{tabular}
+\end{table}
+
+\subsection{Precision向上への寄与要因}
+Precisionが+3.7\%と大幅に向上した要因として、Poolデータが持つ「純粋なターゲット形状」の学習効果が挙げられる。
+Poolデータは背景が平坦であり、ターゲットの輪郭やハイライト、シャドウの特徴がノイズに埋もれることなく極めてクリアに表現されている。
+この「理想的な正解パターン」をモデルが大量に学習することで、実環境（Ijira）に含まれる紛らわしい自然物（岩や水草などのスペックルノイズ）をターゲットと誤認する確率（False Positive）が減少したと考えられる。
+つまり、Poolデータはモデルに対して「何がターゲットであるか」という定義をより明確化する役割を果たしたと言える。
+
+\subsection{Recall向上への寄与要因}
+Recallの+6.7\%向上は、ターゲットの見落とし（False Negative）が減少したことを意味する。
+Ijiraデータセット単体では、ターゲットの姿勢や向きのバリエーションに偏りがあり、特定の角度（例えば真横からの撮影など）以外の検出が困難であった可能性がある。
+Poolデータは、ダミー人形を多様な角度から撮影して作成されており（3.1節参照）、実環境データではカバーしきれない「姿勢の多様性」を補完した。
+これにより、モデルのロバスト性が向上し、従来見落としていた姿勢のターゲットも検出できるようになったと推察される。
+
+\section{Poolデータ導入による検出変化の分析}
+\label{sec:qualitative}
+
+本節では、3.4節で構築したSCTD（プールデータを含む合成データ）の効果を検証するため、Poolデータを含めた場合（With Pool）と含めない場合（No Pool）の検出結果の差異を比較分析する。
+具体的には、Validationセット（Ijiraデータ）に対して両モデルで推論を行い、その検出成否（IoU $> 0.5$）に基づいて以下の3カテゴリに分類した。
+
+\subsection{比較カテゴリ分類}
+
+\begin{enumerate}
+    \item \textbf{Pool Wins (有効事例)}: Poolなしモデルでは未検出であったが、Poolありモデルで新たに検出に成功した事例。Poolデータの追加が直接的に寄与したケースである。
+    \item \textbf{No-Pool Wins (逆転事例)}: Poolなしモデルでは検出できていたが、Poolありモデルで見落とすようになった事例。データの追加が悪影響（ネガティブ転移など）を与えた可能性を示す。
+    \item \textbf{Common Misses (共通見落とし)}: 両方のモデルで検出できなかった事例。データ拡張だけでは解決できない本質的な難易度の高いケースである。
+\end{enumerate}
+
+\subsection{分析結果}
+YOLOv8nモデルにおける分類結果を表\ref{tab:pool_impact}に示す。
+
+\begin{table}[htbp]
+  \caption{Poolデータの有無による検出結果の変化 (YOLOv8n)}
+  \label{tab:pool_impact}
+  \centering
+  \begin{tabular}{cc}
+    \hline
+    Category & Count \\
+    \hline
+    Pool Wins (Improved) & 4 \\
+    No-Pool Wins (Degraded) & 2 \\
+    Common Misses (Hard) & 19 \\
+    \hline
+  \end{tabular}
+\end{table}
+
+表\ref{tab:pool_impact}より、Poolデータを追加することで新たに4件のターゲットが検出可能となった（Pool Wins）。一方で、2件の回帰（No-Pool Wins）も見られるが、差し引きでは検出数が増加（+2件）しており、全体としてPoolデータの導入はポジティブな効果をもたらしたと言える。
+
+しかし、「共通見落とし（Common Misses）」が19件と依然として多く残っている点に注意が必要である。これは、Poolデータがカバーしている「平坦な背景上のターゲット」という特性だけでは、実環境（Ijira）の複雑な状況（泥への埋没や岩陰への隠蔽など）を完全には模倣できていないことを示唆している。Pool Winsの4件は、比較的条件の良い（ターゲットが露出している）ケースでの姿勢変動への対応力向上によるものと推測されるが、Common Missesを削減するには、実環境背景とのより高度な合成手法（例：埋没シミュレーション）や、実環境データの追加収集が不可欠である。

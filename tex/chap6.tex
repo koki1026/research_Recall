@@ -1,0 +1,103 @@
+\chapter{Cross Validationによるロバスト性評価}
+\label{chap:cv}
+
+\section{はじめに}
+第5章において、Biased Augmentationの導入により、特定条件下での難例検出性能が大幅に改善されることを確認した。
+しかしながら、単一のTrain/Validation分割（Hold-out検証）による評価では、使用したValidationデータセットの偏り（Split Bias）によって、モデルの性能が過大または過小に評価されているリスクが排除できない。
+特にソナー画像のように、背景のバリエーションが多様（岩、泥、水草など）で、かつターゲット数が限られているデータセットにおいては、特定の分割で「たまたま簡単な画像がValidationに含まれた」だけである可能性がある。
+
+そこで本章では、構築したSSSDデータセットに対して\textbf{5-Fold Cross Validation（5分割交差検証）}を適用し、モデルの汎化性能およびロバスト性を統計的かつ包括的に検証する。
+さらに、同一画像に対して異なるAugmentationを適用した際の検出結果のばらつき（Augmentation Consistency）を分析し、モデルの不安定性を定量化する。
+
+\section{5-Fold Cross Validationの設計}
+\label{sec:cv_design}
+
+\subsection{分割手順}
+公平な評価を行うため、データセット分割には以下の厳密なルールを適用した。
+
+\begin{enumerate}
+    \item \textbf{原画像単位での分割}: SSSDの元画像（Raw Sonar Image）288枚をベースとし、Augmentationで生成された派生画像（各6バリエーション）がTrainとValidationに混在しないよう、必ず「親ID（Parent ID）」に基づいてグループ化を行った。
+    \item \textbf{層化抽出（Stratified Sampling）}: 各Foldに含まれるターゲット数や背景の難易度が極端に偏らないよう、ランダムシードを固定して均等分割を行った。
+    \item \textbf{5分割の実施}: 全データを5つのサブセット（Fold 0 〜 Fold 4）に分割し、それぞれのFoldについて「4つを学習（Train）、1つを評価（Validation）」とする実験を5回繰り返した。
+\end{enumerate}
+
+この手順により、全1,728枚（$288 \times 6$）の画像が、必ず一度は「未知のテストデータ」として評価されることになり、データセット全体に対するモデルの真の実力を測ることが可能となった。
+
+\section{Cross Validation結果（全体性能）}
+\label{sec:cv_result}
+
+5回の実験結果を統合（Micro-average）し、モデル全体の性能を算出・分析した。
+
+\subsection{定量的評価}
+5-Fold全体の統合結果において、全ターゲットに対するMiss Rate（見落とし率）は約11.7\%（全1,728枚中203枚の見落とし）であった。
+これは、第4章時点での初期モデル（約30\%の見落とし）と比較して大幅な改善であり、第5章で導入したBiased Augmentationが、特定の分割に依存せず、安定して性能向上に寄与していることを裏付けている。
+
+また、各FoldごとのRecall（再現率）のばらつきを以下に示す。
+
+\begin{itemize}
+    \item \textbf{Fold 0}: Recall 0.869 (YOLOv8n / SS-YOLO 同等)
+    \item \textbf{Fold 1}: Recall 0.891 (最高性能)
+    \item \textbf{Fold 2}: Recall 0.842
+    \item \textbf{Fold 3}: Recall 0.855
+    \item \textbf{Fold 4}: Recall 0.840 (最低性能)
+\end{itemize}
+
+Fold間の最大差は約5ポイント（0.840 〜 0.891）であり、データ分割によって評価値にこれだけの変動が生じることが確認された。この事実は、公的データセットを用いたベンチマークにおいても、単一分割での評価がいかに危険であるかを示唆している。
+
+\section{再現性のある難例（Consistent Hard Cases）の同定}
+\label{sec:hardcase_cv}
+
+Cross Validationの最大の利点は、モデルが「偶然間違えた画像」と「必然的に間違えた画像」を区別できる点にある。
+5つの異なるモデル（各Foldの学習結果）全てにおいて、一貫して検出に失敗した画像IDを「真の難例（Consistent Hard Cases）」として特定した。
+
+詳細な追跡調査の結果、以下の画像群が特定された。
+
+\begin{itemize}
+    \item \textbf{ID: 103117} (6/6 Miss): 背景の岩陰とダミーが重なり、音響シャドウが完全に消失している事例。
+    \item \textbf{ID: 32113} (6/6 Miss): ターゲットが極めて小さく、スペックルノイズと輝度が同等である事例。第5章のGrid Searchでも検出不能であった。
+    \item \textbf{ID: 124867} (5/6 Miss): 泥の中に半埋没しており、形状特徴が崩れている。
+    \item \textbf{ID: 48514, 81701} (High Miss Rate): 新たに特定された難例。背景テクスチャが複雑で、誤検知（FP）を避ける学習が過剰に作用し、ターゲットを見落としている（Conservative Prediction）と推測される。
+\end{itemize}
+
+特に ID \texttt{103117} は、特定の単発実験では検出に成功していたケースもあったが、CVを通じた検証により「基本的には検出困難であり、成功はまぐれ（偶然の重みの初期値やAugmentationの当たりなど）であった」ことが判明した。
+
+\section{Augmentation Consistencyによるモデルの安定性評価}
+\label{sec:consistency}
+
+さらに、モデルの予測の確実性（Uncertainty）を評価するため、同一のValidation画像に対して異なるAugmentation（Test Time Augmentationに近い摂動）を与えた場合の予測の一貫性を分析した。
+
+\subsection{分析手法}
+Validation画像に対し、回転や反転などの軽微な変換（Aug0〜Aug4）を加えた5つのバリエーションを作成し、それぞれの検出結果を比較した。理想的なモデルであれば、多少の回転や反転があっても検出結果は不変であるべきである。
+
+\subsection{観測された不安定性}
+分析の結果、いくつかの画像において、摂動によって検出結果が容易に覆る現象（Instability）が観測された。
+
+\begin{flushleft}
+\textbf{事例: ID 75704 (Augmentationによる検出揺れ)}
+\end{flushleft}
+\begin{itemize}
+    \item Original: \textbf{Miss} (Recall 0.5) - 2個中1個見落とし
+    \item Aug0: \textbf{Hit} (Recall 1.0) - 完全検出
+    \item Aug1: \textbf{Hit} (Recall 1.0) - 完全検出
+    \item Aug2: \textbf{Miss} (Recall 0.0) - 完全見落とし
+\end{itemize}
+
+このように、人間目視ではほぼ同じに見える画像であっても、わずかな画素値の変化や配置の変更によって、モデルの検出器が反応したりしなかったりする挙動が確認された。
+これは、モデルがターゲットの「本質的な形状（Shape）」ではなく、局所的な「テクスチャパターン（Texture）」や「背景とのコントラスト」に過剰に依存している証拠（Texture Bias）と言える。
+
+\subsection{モデルごとの比較}
+同様の分析を各アーキテクチャで行った結果、YOLOv8nが最も「揺れ」が少なく（4グループのみ変動）、DBNetは入力変換に対する感度が高すぎて結果が安定しない（7グループ変動）傾向が確認された。
+これは、YOLO系のアンカーベース（あるいはアンカーフリー）検出器が、比較的ロバストな特徴抽出を行っているのに対し、セグメンテーションベースの手法（DBNet）は画素単位の変動に敏感であるためと考察される。
+
+\section{本章のまとめ}
+\label{sec:cv_summary}
+
+本章では、5-Fold Cross ValidationとAugmentation Consistency分析を通じて、モデルの評価を多角的に行った。
+
+\begin{itemize}
+    \item \textbf{汎化性能の保証}: 特定のデータ分割に依存しない、信頼性の高い性能指標（Recall $\approx 0.87$）を確立した。
+    \item \textbf{真の難例の特定}: データ拡張や学習の偶然性に左右されない、本質的な検出困難事例（埋没、岩陰）を洗い出した。
+    \item \textbf{安定性の課題}: 一部の画像において、軽微な入力変化で検出結果が変動する不安定さを確認し、CNN特有のTexture Biasの問題を指摘した。
+\end{itemize}
+
+これらの知見は、実海域での運用において「何が見えて、何が見えないか」という期待値を正しく設定するために不可欠なものである。

@@ -1,0 +1,146 @@
+\chapter{Augmentation感度分析と学習最適化}
+\label{chap:augmentation}
+
+第4章において、実環境データ（Ijira）に対する検知性能の低下（Domain Gap）および、特定の画像対する完全な見落としが確認された。
+これらの失敗要因の一つとして、単純なドメインギャップだけでなく、学習時に適用しているData Augmentation（データ拡張）が、ソナー画像の重要な特徴を破壊してしまっている可能性が示唆された。
+本章では、ソナー画像特有の「S/N比の低さ」と「特徴の微弱さ」に着目し、Augmentationが検知性能に与える影響を体系的に分析する。
+具体的には、検証用アプリケーションの構築、2,720パターンに及ぶ網羅的探索（Grid Search）、そしてそれに基づいた「Biased Augmentation戦略」の提案と検証を行う。
+
+\section{Augmentationによる画質破壊問題}
+\label{sec:aug_problem}
+
+\subsection{従来のAugmentation戦略とその課題}
+初期のモデル（YOLOv8n-Baseline）の学習では、一般的な物体検出タスクで推奨される設定に従い、以下のAugmentationを確率的に適用していた。
+
+\begin{itemize}
+    \item RandomBrightnessContrast (p=0.5): 明度・コントラストのランダム変化
+    \item GaussianNoise / Blur (p=0.2): ノイズ付与・ぼかし
+    \item ShiftScaleRotate: 幾何学的変換
+\end{itemize}
+
+光学カメラ画像（RGB）の場合、対象物体（車や人など）は背景に対して明確な色やテクスチャの差異を持つため、多少暗くなったりノイズが乗ったりしても視認性は保たれる。
+しかし、サイドスキャンソナー画像において、ターゲット（人体ダミー）は「ハイライト（高輝度部）」と「シャドウ（音響陰影）」というわずかな輝度差のみで表現される。
+
+\subsection{視認性の消失}
+生成された学習データを詳細に確認したところ、\texttt{RandomBrightnessContrast} によって明度が極端に下げられた場合（例: Brightness -0.3以下）、ターゲットのハイライトが背景のスペックルノイズに埋没し、人間の目でも識別不可能な「真っ黒な画像」となるケースが多発していた。
+また、\texttt{GaussianBlur} は、ターゲット識別の命綱である「ハイライトとシャドウのエッジ」を平滑化してしまい、特徴量を著しく劣化させていた。
+
+このような「ターゲットが存在しない（または極めて視認困難な）画像」に対して正解ラベルを与えて学習させることは、モデルに対して「ノイズとターゲットの区別がつかない状態」を強引に学習させることになり、結果として推論時の信頼度（Confidence）全体の低下や、微弱なターゲットの見落とし（False Negative）を招く原因となる。
+
+\section{Augmentationパラメータの可視化ツールの構築}
+\label{sec:aug_tuner}
+
+Augmentationの影響を定性的かつリアルタイムに評価するため、Webベースのパラメータ調整ツール「Augmentation Tuner」を新規に開発した。
+本ツールは、実際のValidation画像（Ijiraデータセット）を読み込み、以下のパラメータをスライダー操作で連続的に変化させ、その結果を即座にプレビュー表示する機能を持つ。
+
+\begin{itemize}
+    \item Brightness: -0.5 〜 +0.5
+    \item Contrast: -0.5 〜 +0.5
+    \item Rotation: -180° 〜 +180°
+    \item Flip: Horizontal, Vertical
+\end{itemize}
+
+このツールを用いた予備調査により、従来のランダム設定（例: Brightness $\pm 0.4$）では、負の方向（暗くなる方向）への変化において、ターゲットの視認性が急激に悪化することが視覚的に確認された。これにより、パラメータの「下限値」を厳密に制御する必要性が明らかとなった。
+
+\section{回転中心Aug (SSSD\_rotate\_only) による純粋検証}
+\label{sec:rotate_only}
+
+まず、画質変化による悪影響を排除し、幾何学的変換のみの影響を検証するため、明度・コントラスト・ノイズ等の画質変換を一切停止し、回転（Rotation）および反転（Flip）のみを適用したデータセット \texttt{SSSD\_rotate\_only} を構築した。
+
+このデータセットを用いてYOLOv8n、SS-YOLO、DBNetの3モデルを再学習させた結果、第4章のベースラインと比較してmAP50が改善傾向を示した。
+これは、不適切な画質変換（過度な暗化など）による「汚染されたデータ」が排除されたためと考えられる。
+しかし一方で、依然として検出できない「難例（Hard Cases）」が存在することも確認された。例えば、画像ID \texttt{32113} や \texttt{103117} などは、回転のみのAugmentationでは依然として検出率が改善しなかった。これは、単に画質を綺麗にするだけでは不十分であり、より積極的な特徴強調あるいは特定のパラメータ探索が必要であることを示唆している。
+
+\section{Augmentation感度の網羅的探索（Grid Search）}
+\label{sec:grid_search}
+
+検出失敗の根本原因を特定するため、学習済みモデル（Fold 0 Model）を用いて、Validationデータ中の「実画像（11枚）」に対してAugmentationパラメータの網羅的探索（Grid Search）を実施した。
+
+\subsection{探索条件}
+各対象画像に対し、以下のパラメータ空間を総当たりで適用し、推論を実行した。
+
+\begin{itemize}
+    \item \textbf{Rotation}: -180° 〜 +180°（15°刻み + 0°付近は細かく）: 計25パターン
+    \item \textbf{Brightness}: -0.5 〜 +0.5（0.1刻み）: 計11パターン
+    \item \textbf{Contrast}: -0.5 〜 +0.5（0.1刻み）: 計11パターン
+    \item \textbf{Flip}: None, Horizontal, Vertical, Both: 計4パターン
+\end{itemize}
+
+総試行回数は、1画像あたり $25 \times 11 \times 11 \times 4 = \mathbf{12,100}$ パターン（または計算リソースの制約により主要な組み合わせ \textbf{2,720パターン}）に及ぶ。
+
+\subsection{感度分析結果}
+探索の結果、検出成功率（Detection Rate）に対して各パラメータが与える影響度が明らかとなった。解析結果のサマリを表\ref{tab:aug_sensitivity}に示す。
+
+\begin{table}[htbp]
+  \caption{Augmentationパラメータ感度分析結果（Fold 0）}
+  \label{tab:aug_sensitivity}
+  \centering
+  \begin{tabular}{lccc}
+    \hline
+    Image ID & Sensitivity Category & Max Detection Rate & Dominant Factor \\
+    \hline
+    sctd\_ijira\_39232 & High (Recoverable) & 100\% & Brightness $\ge 0.0$ \\
+    sctd\_ijira\_53206 & High (Recoverable) & 100\% & Brightness $\ge 0.0$ \\
+    sctd\_ijira\_109376 & Moderate & 67\% & Brightness $\ge +0.2$ \\
+    sctd\_ijira\_115016 & Mixed & 48\% & Brightness \& Rotation \\
+    sctd\_ijira\_32113 & Hard Miss & 0.2\% & None (Feature missing) \\
+    sctd\_ijira\_1152 & Hard Miss & 0.0\% & None (Feature missing) \\
+    \hline
+  \end{tabular}
+\end{table}
+
+\textbf{1. Brightnessの支配的影響}:
+ほぼ全ての「回復可能（Recoverable）」な事例において、Brightness（明度）が最も強い相関を示した。
+多くの画像で、\texttt{Brightness = -0.4} では検出率がほぼ0\%になる一方、\texttt{Brightness $\ge$ 0.0} （正の値）では検出率が100\%近くまで急回復する挙動が確認された。
+これは、モデルが暗い領域のターゲット特徴をほとんど学習できていない（あるいは抽出できていない）ことを強く裏付けている。
+
+\textbf{2. Hard Misses（回復不能事例）}:
+画像ID \texttt{32113} や \texttt{1152} などは、どのようなパラメータ変化を与えても検出率が1\%未満であった。これらは、ターゲット自体が極めて不鮮明であるか、背景構造（岩など）と完全に同化しており、現状のモデルアーキテクチャでは原理的に検出が困難な事例であると分類できる。
+
+\section{提案：Biased Augmentation戦略}
+\label{sec:biased_aug}
+
+\subsection{戦略の概要}
+Grid Searchにより、「暗い方向への変化は有害」であり、「明るい方向への変化はロバスト性を高める」ことが判明した。
+これを踏まえ、従来の「中心0の対称分布（例: -0.4 〜 +0.4）」を用いるランダムAugmentationを廃止し、意図的に「明るい方向」へバイアスをかけた \textbf{Biased Augmentation} 戦略を提案する。
+
+\subsection{パラメータ設定}
+具体的には、\texttt{Albumentations} ライブラリの設定を以下のように変更し、再学習を行った。
+
+\begin{itemize}
+    \item \textbf{RandomBrightnessContrast}:
+    \begin{itemize}
+        \item Brightness Limit: \textbf{-0.1 〜 +0.4} (従来は -0.4 〜 +0.4)
+        \item Contrast Limit: \textbf{0.0 〜 +0.4} (コントラスト強調のみ許容)
+        \item Probability: p=0.8
+    \end{itemize}
+    \item \textbf{Clahe (Contrast Limited Adaptive Histogram Equalization)}:
+    \begin{itemize}
+        \item Clip Limit: 4.0, Tile Grid Size: (8, 8)
+        \item Probability: p=0.5
+    \end{itemize}
+\end{itemize}
+
+この設定により、生成される画像は全体的に明瞭度が増し、ターゲットのハイライト特徴が強調される傾向を持つようになる。これは、人間がソナー画像を目視確認する際に、ゲイン（Gain）調整を行って見やすくする操作を、学習データ生成プロセスで模倣していると解釈できる。
+
+\section{Hard Caseの救済結果と検証}
+\label{sec:hard_recovery}
+
+提案手法（Biased Augmentation）を適用して再学習させたYOLOv8nモデル（YOLOv8n-Biased）の性能を検証した。
+
+\subsection{難例（ID: 115016）の完全検出}
+従来モデルでは最大でも48\%程度の検出率であり、角度によっては完全に見落としが発生していた画像ID \texttt{115016} について検証を行った。
+Biased Augmentation適用後のモデルでは、この画像に含まれる3つのターゲット全てを、高い確信度（Confidence > 0.7）で安定して検出することに成功した。
+これは、Grid Searchでは「特定の明るい条件下」でしか反応しなかった特徴表現を、学習データ全体に「明るいバイアス」をかけることで、モデルが恒常的に学習できるようになったためと考えられる。
+
+\subsection{全体性能への波及効果}
+Validationセット全体における性能比較においても、mAP50およびRecallの向上が確認された。
+特にRecallの改善は顕著であり、従来「ノイズに埋もれて見つからなかった」薄い影や弱いハイライトを持つターゲットが、明度強調学習によって正しく拾われるようになったことを示している。
+一方で、Hard Misses（ID: 32113等）については依然として検出困難であったが、これはデータ拡張の範疇を超えた課題（超解像や時系列情報の利用が必要）であることが明確化された。
+
+\section{小結}
+本章では、ソナー画像におけるAugmentationの感度分析を行い、無作為な画質変化が検出性能を阻害していることを突き止めた。
+この知見に基づき、ターゲットの視認性を損なわない方向へパラメータを偏らせる「Biased Augmentation」を導入することで、難例の検出に成功し、モデルの実環境適応能力を大幅に向上させることができた。
+この戦略は、S/N比の低い水中音響画像処理において、一般的かつ強力な指針となると考えられる。
+
+

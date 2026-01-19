@@ -1,0 +1,106 @@
+\chapter{推論最適化：Combinatorial Test-Time Augmentation}
+\label{chap:tta}
+
+\section{はじめに}
+第6章までの検証を通じて、YOLOv8nとBiased Augmentationの組み合わせが高いロバスト性を示すことが確認された。
+しかしながら、5-Fold Cross Validationの結果からもわかるように、「ターゲットの視認性（S/N比）」が極めて低い難例（Hard Cases）においては、依然として単一の推論結果では検出に失敗する事例（Missed Recalls）が残存している。
+特に、画像ID \texttt{81701} のように「わずかなパラメータ変化で検出可否が入れ替わる不安定さ」を持つ事例については、推論時に意図的に入力を揺らして複数の予測を得ることで、見落としを救済できる可能性がある。
+
+本章では、学習時のデータ拡張範囲と整合性を持たせた**Combinatorial Test-Time Augmentation (Combinatorial TTA)** を提案し、難例の救済効果とそれに伴う誤検知（False Positive）の増加というトレードオフについて定量的に評価する。
+
+\section{TTA導入の背景と同定された課題}
+\label{sec:tta_background}
+
+\subsection{ソナー画像の特異性}
+一般的なTTA（水平反転やマルチスケールなど）は、RGB画像に対して行われることが多いが、サイドスキャンソナー画像においては「明度のわずかな違い」がターゲット（ハイライト）の視認性を決定的に左右することが第5章の感度分析で明らかとなっている。
+したがって、幾何学的変換（Geometric TTA）だけでなく、画質変換（Photometric TTA）を組み合わせることが必須となる。
+
+\subsection{学習分布との整合性問題（Domain Shift）}
+推論時に過度な変換（例：極端に明るくする、極端に回転させる）を行うと、入力画像がモデルの学習分布（Training Distribution）から外れてしまい（OOD: Out-Of-Distribution）、逆に検出性能が低下するリスクがある。
+そのため、TTAで適用するパラメータ範囲は、学習時に用いたAugmentationの範囲内、かつ「ターゲットを破壊しない範囲」に厳密に制限する必要がある。
+
+\section{提案手法：Combinatorial TTA}
+\label{sec:proposed_tta}
+
+本研究では、学習済みモデル（YOLOv8n-Biased）に対して、以下の変換ルールの**直積（Cartesian Product）**によって生成された画像群を入力とし、その検出結果を統合する手法を提案する。
+
+\subsection{パラメータ空間の設計}
+学習時のBiased Augmentation設定（第5章参照）に基づき、以下の離散値を採用した。
+
+\begin{itemize}
+    \item \textbf{Rotation}: 0°（なし）, -20°, +20°
+    \item \textbf{Focus Flip}: なし, 水平反転（Horizontal）
+    \item \textbf{Brightness}: 0.0（なし）, -0.1, +0.1, +0.2, +0.3, +0.4
+    \item \textbf{Contrast}: 0.0（なし）, +0.1, +0.2, +0.3, +0.4
+\end{itemize}
+
+これらの組み合わせにより、1枚の元画像に対して最大で $3 \times 2 \times 6 \times 5 = 180$ 通り（または計算コストを考慮したサブセット約80通り）の推論を実行する。これを **Combinatorial TTA** と呼称する。
+
+\subsection{Dense TTA（単独変換）との比較}
+比較対象として、各パラメータを単独で変化させる（例：回転のみ、明度のみ）**Dense TTA** も実装した。
+しかし、予備実験においてDense TTAのRecall向上率は限定的（79.2%）であり、難例ID \texttt{81701} を検出することはできなかった。
+これは、難例の検出には「明るくして（Brightness）、かつ回転させる（Rotation）」といった\textbf{複合的な条件適合}が必要であることを示唆している。Combinatorial TTAはこの複合条件を網羅的に探索することができる。
+
+\section{実画像のみを用いた最終検証（Original-only Verification）}
+\label{sec:original_only}
+
+ValidationデータセットにはAugmentation済みの画像も含まれているため、このままでは実運用環境（生画像のみが入力される状況）との乖離が生じる。
+そこで、Validationセットの中から「Augmentationされていない純粋なOriginal画像（20ターゲット）」のみを抽出し、Combinatorial TTAの効果を検証した。
+
+\subsection{実験結果}
+結果サマリを以下に示す。
+
+\begin{itemize}
+    \item \textbf{ターゲット総数}: 20個
+    \item \textbf{検出成功数}: 19個
+    \item \textbf{Recall}: \textbf{95.0\%}
+\end{itemize}
+
+単一推論では見落としていたID \texttt{81701} を含む、ほぼ全てのターゲットを検出することに成功した。唯一見落とされた1件は、第6章で「特徴消失（Feature Missing）」と判断されたID \texttt{32113} であり、これはTTAでも救済不可能であった。
+この結果により、Combinatorial TTAは「特徴が存在するが見えにくい」事例に対して極めて有効であることが実証された。
+
+\section{5-Fold CVにおけるTTA性能評価}
+\label{sec:tta_cv}
+
+さらに、5-Fold Cross Validationの全学習モデルを用いて、データセット全体（Original画像のみ）に対するTTA評価を行った。
+
+\subsection{定量的指標}
+検出結果の統合方法として、いずれかの変換画像で検出されれば「検出（Positive）」とみなす **Existence Recall（存在リコール）** を採用した。
+
+\begin{itemize}
+    \item \textbf{Existence Recall}: \textbf{91.25\%}
+    \item \textbf{Strict Recall (IOU>0.5, NMS統合後)}: 87.50\%
+    \item \textbf{Precision}: 15.45\%
+\end{itemize}
+
+\subsection{Result Analysis}
+Recallは90%を超える高い値を達成したが、一方でPrecisionは約15%と著しく低下した。
+これは、TTAによって各画像の「背景ノイズ」に対しても何らかの変換条件で過剰反応（False Positive）してしまう確率が増加したためである。
+つまり、Combinatorial TTAは「見落としを極限まで減らす（High Sensitivity）」ことには成功したが、その代償として「誤検知が増える（Low Specificity）」という明確なトレードオフが存在する。
+
+\section{考察と運用上の提言}
+\label{sec:tta_discussion}
+
+本実験の結果から、実環境におけるYOLOv8nを用いたソナー探索システムについて、以下の運用フローを提言する。
+
+\begin{enumerate}
+    \item \textbf{Primary Screening（一次スクリーニング）}:
+    Combinatorial TTAを適用し、Recall 90%超の高感度設定で「怪しい箇所」をすべてリストアップする。この段階では誤検知が多くても許容する。
+    
+    \item \textbf{Secondary Verification（二次検証）}:
+    検出された候補領域（ROI）に対して、より高精度な識別モデル（例えば計算コストの高いTransformer系モデルや、時間方向のトラッキング処理）を適用し、FPを削除する。
+    または、ROV（遠隔操作無人探査機）を該当座標へ向かわせ、カメラや高解像度ソナーで詳細確認を行う。
+\end{enumerate}
+
+この「広範囲を高感度で粗く探索し、候補を絞り込む」というアプローチは、広大な水域から小さな遺留品を捜索する実際の救助活動フローと合致しており、Combinatorial TTAはその一次スクリーニングエンジンとして最適であると結論付けられる。
+
+\section{本章のまとめ}
+\label{sec:tta_summary}
+
+本章では、単一推論の限界を突破するためにCombinatorial TTAを導入し、以下の成果を得た。
+
+\begin{itemize}
+    \item 学習時Augmentationと整合したパラメータ設計により、モデルの安定性を担保しつつ探索空間を拡張した。
+    \item 単独変換（Dense TTA）では救済できない複合的な難例を、直積探索によって救済可能であることを示した（Recall 95%達成）。
+    \item Recall向上と引き換えにPrecisionが低下するトレードオフを確認し、これを前提とした「高感度スクリーニング」としての運用モデルを提言した。
+\end{itemize}
